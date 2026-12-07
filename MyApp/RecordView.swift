@@ -1,0 +1,280 @@
+import SwiftUI
+import Charts
+import CoreBluetooth
+
+/// Streams and decodes data from every connected patch.
+struct RecordView: View {
+    let ble: BLEManager
+    let recordings: RecordingManager
+    @AppStorage(PatchNames.storageKey) private var patchNamesStorage = PatchNames.defaultStorage
+
+    private var patchSessions: [PeripheralSession] {
+        let names = PatchNames.decode(patchNamesStorage)
+        return ble.connectedSessions.filter { PatchNames.matches($0.name, in: names) }
+    }
+
+    var body: some View {
+        Group {
+            if patchSessions.isEmpty {
+                ContentUnavailableView(
+                    "No Patches Connected",
+                    systemImage: "bandage",
+                    description: Text("Connect a patch from the Patches screen to start recording."))
+            } else {
+                List {
+                    ForEach(patchSessions, id: \.peripheral.identifier) { session in
+                        PatchRecordSection(recorder: recordings.recorder(for: session))
+                    }
+                }
+            }
+        }
+        .navigationTitle("Record")
+    }
+}
+
+private struct PatchRecordSection: View {
+    let recorder: ArgusRecorder
+    /// Details (montage, stream cards, charts) are collapsed by default.
+    @State private var isExpanded = false
+
+    var body: some View {
+        Section {
+            HStack {
+                statusText
+                Spacer()
+                if recorder.phase == .streaming {
+                    Button("Stop", role: .destructive) { recorder.stop() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                } else {
+                    Button("Start") { recorder.start() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!recorder.canStart)
+                }
+            }
+
+            BatteryLine(percent: batteryPercent)
+
+            if let startedAt = recorder.startedAt {
+                StartedLine(startedAt: startedAt, isRunning: recorder.phase == .streaming)
+            }
+
+            if !recorder.hasArgusService {
+                Text("Waiting for the Argus service… (is this an Argusis device?)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if recorder.montage != nil || !recorder.snapshots.isEmpty {
+                DisclosureGroup(isExpanded ? "Collapse" : "Expand", isExpanded: $isExpanded) {
+                    details
+                }
+            }
+        } header: {
+            Text(recorder.session.name)
+        }
+
+        if recorder.phase == .streaming || !recorder.epochs.isEmpty {
+            RecentEpochsSection(recorder: recorder)
+        }
+    }
+
+    @ViewBuilder
+    private var details: some View {
+        if let montage = recorder.montage {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Montage").font(.caption.bold())
+                Text(montage.describe()).font(.caption)
+                if let preset = Argus.presetMatching(montage) {
+                    Text("Preset: \(preset.name)").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+        }
+
+        if recorder.malformedPackets > 0 {
+            Text("\(recorder.malformedPackets) malformed packets ignored")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        }
+
+        // Battery has its own line above, so it isn't repeated with the sensor data.
+        ForEach(recorder.snapshots.filter { $0.stream != .battery }) { snapshot in
+            StreamCard(snapshot: snapshot, montage: recorder.montage)
+        }
+    }
+
+    /// Latest battery level, or nil if no battery frame yet or the level is unknown.
+    private var batteryPercent: Int? {
+        guard let snapshot = recorder.snapshots.first(where: { $0.stream == .battery }),
+              let battery = try? Argus.decodeBattery(snapshot.latest),
+              !battery.levelUnknown else { return nil }
+        return battery.percent
+    }
+
+    @ViewBuilder
+    private var statusText: some View {
+        switch recorder.phase {
+        case .idle:
+            Text("Idle").foregroundStyle(.secondary)
+        case .starting(let step):
+            HStack(spacing: 6) {
+                ProgressView()
+                Text(step)
+            }
+            .font(.caption)
+        case .streaming:
+            Label("Streaming", systemImage: "dot.radiowaves.left.and.right")
+                .foregroundStyle(.green)
+        case .stopping:
+            Text("Stopping…").foregroundStyle(.secondary)
+        case .failed(let message):
+            Text(message).foregroundStyle(.red).font(.caption)
+        }
+    }
+}
+
+/// "Battery: 34% [bar]", or "Battery NA" when the level is unknown.
+private struct BatteryLine: View {
+    let percent: Int?
+
+    var body: some View {
+        if let percent {
+            HStack(spacing: 6) {
+                Text("Battery: \(percent)%")
+                Image(systemName: Self.symbol(for: percent))
+                    .foregroundStyle(percent <= 20 ? .red : .green)
+            }
+            .font(.subheadline.monospacedDigit())
+        } else {
+            Text("Battery: NA")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    /// Nearest of the SF Symbols battery levels (0, 25, 50, 75, 100 %).
+    private static func symbol(for percent: Int) -> String {
+        let step = min(max(Int((Double(percent) / 25).rounded()), 0), 4) * 25
+        return "battery.\(step)percent"
+    }
+}
+
+/// Live statistics, latest decoded values and (for EEG/PPG/IMU) a scrolling plot for one stream.
+private struct StreamCard: View {
+    let snapshot: StreamSnapshot
+    let montage: Argus.Montage?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(snapshot.stream.name.uppercased()).font(.headline)
+                Spacer()
+                Text(rateText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            Text("\(snapshot.packets) packets · \(snapshot.frames) frames · \(snapshot.channels) ch")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            if snapshot.hasGaps {
+                Text("Gaps: \(snapshot.seqGaps) seq (\(snapshot.lostPackets) lost) · \(snapshot.droppedFlags) dropped · \(snapshot.timeGaps) time")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+
+            ForEach(Array(valueLines.enumerated()), id: \.offset) { _, line in
+                Text(line).font(.caption.monospaced())
+            }
+
+            if !snapshot.plot.isEmpty {
+                Chart(snapshot.plot) { sample in
+                    LineMark(
+                        x: .value("Time (s)", sample.t),
+                        y: .value("Value", sample.value),
+                        series: .value("Channel", sample.channel))
+                    .foregroundStyle(by: .value("Channel", sample.channel))
+                    .lineStyle(StrokeStyle(lineWidth: 1))
+                }
+                .chartYScale(domain: .automatic(includesZero: false))
+                .chartXAxis(.hidden)
+                .chartLegend(position: .bottom)
+                .frame(height: 120)
+
+                if let caption = plotCaption {
+                    Text(caption).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var rateText: String {
+        let measured = String(format: "%.1f Hz", snapshot.measuredRateHz)
+        guard let nominal = snapshot.nominalRateHz else { return measured }
+        return measured + " / " + String(format: "%g Hz", nominal)
+    }
+
+    private var plotCaption: String? {
+        switch snapshot.stream {
+        case .eeg: "µV at the electrodes, mean removed, last 5 s"
+        case .ppg: "ADC codes, mean removed, last 5 s"
+        case .imu: "Acceleration, milli-g, last 5 s"
+        default: nil
+        }
+    }
+
+    /// Human-readable decoding of the most recent frame.
+    private var valueLines: [String] {
+        let row = snapshot.latest
+        guard !row.isEmpty else { return [] }
+        switch snapshot.stream {
+        case .eeg:
+            let gains = montage?.gains() ?? [2]
+            let labels = montage?.channelLabels() ?? []
+            return row.enumerated().map { i, code in
+                let uv = Argus.eegCodeToUV(code, gain: Double(gains[min(i, gains.count - 1)]))
+                let label = i < labels.count ? labels[i] : "CH\(i + 1)"
+                return "\(label): \(String(format: "%.1f", uv)) µV (code \(code))"
+            }
+        case .ppg:
+            return row.enumerated().map { i, code in
+                let label = i < Argus.ppgChannelLabels.count ? Argus.ppgChannelLabels[i] : "PPG \(i + 1)"
+                return "\(label): \(code)"
+            }
+        case .imu:
+            var lines = ["accel: " + row.prefix(3).map { "\($0)" }.joined(separator: ", ") + " mg"]
+            if row.count >= 6 {
+                lines.append("gyro: " + row[3..<6].map { String(format: "%.1f", Double($0) / 10) }.joined(separator: ", ") + " °/s")
+            }
+            return lines
+        case .temp:
+            return Argus.decodeTemps(row).enumerated().map { i, value in
+                let label = i < Argus.tempChannels.count ? Argus.tempChannels[i] : "Source \(i + 1)"
+                return "\(label): " + (value.map { String(format: "%.2f °C", $0) } ?? "unavailable")
+            }
+        case .battery:
+            guard let battery = try? Argus.decodeBattery(row) else { return [] }
+            return [
+                "Status: \(battery.statusDescription) · level: \(battery.percent.map { "\($0)%" } ?? "unknown")",
+                "Charger input: \(battery.chargerInput ? "yes" : "no") · \(battery.chgDtlsText)",
+            ]
+        case .spectral:
+            guard let reading = try? Argus.decodeSpectral(row) else { return [] }
+            var flags = [String(format: "gain %gx", reading.gain)]
+            if reading.ledOn { flags.append("LED on") }
+            if reading.fast { flags.append("fast mode") }
+            if reading.saturated { flags.append("SATURATED") }
+            let measured = Set(reading.measuredBands().map(\.name))
+            let bands = reading.bands.filter { measured.contains($0.name) }.map { "\($0.name) \($0.counts)" }
+            return [flags.joined(separator: " · "),
+                    bands.joined(separator: "  "),
+                    "VIS \(reading.vis)  FD \(reading.fd)"]
+        case .mic:
+            return ["Last sample: \(row[0])"]
+        case .bioz:
+            return ["I/Q: " + row.map(String.init).joined(separator: ", ")]
+        }
+    }
+}
