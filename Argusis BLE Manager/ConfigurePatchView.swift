@@ -5,9 +5,10 @@ import CoreBluetooth
 struct ConfigurePatchView: View {
     let ble: BLEManager
     @AppStorage(PatchNames.storageKey) private var patchNamesStorage = PatchNames.defaultStorage
+    @AppStorage(PatchNames.countKey) private var patchCount = PatchNames.defaultCount
 
     private var patchSessions: [PeripheralSession] {
-        let names = PatchNames.decode(patchNamesStorage)
+        let names = PatchNames.active(patchNamesStorage, count: patchCount)
         return ble.connectedSessions.filter { PatchNames.matches($0.name, in: names) }
     }
 
@@ -85,8 +86,9 @@ struct MontageEditorView: View {
                     .disabled(isWorking || !recorder.hasArgusService)
             }
         }
-        .task {
-            if deviceMontage == nil { await load() }
+        // Re-runs when battery-monitoring setup finishes, so a patch that just connected loads too.
+        .task(id: recorder.isPreparing) {
+            if deviceMontage == nil && !recorder.isPreparing { await load() }
         }
     }
 

@@ -85,6 +85,10 @@ final class ArgusRecorder {
     private(set) var startedAt: Date?
     /// Finished epochs, oldest first.
     private(set) var epochs: [SleepEpoch] = []
+    /// Latest BATTERY frame on this connection, recording or not.
+    private(set) var latestBattery: Argus.BatteryReading?
+    /// True while battery monitoring is being set up after connecting; Start waits for it.
+    private(set) var isPreparing = false
 
     // Live plot settings.
     private let plotWindowS = 5.0
@@ -99,6 +103,20 @@ final class ArgusRecorder {
     @ObservationIgnored private var pendingNotify: PendingNotify?
     @ObservationIgnored private var epochAccumulator = EpochAccumulator()
     @ObservationIgnored private var epochStart: Date?
+    @ObservationIgnored private var monitoringStarted = false
+    /// EEG gains from the montage read at Start, used for every sample.
+    @ObservationIgnored private var gains: [Int] = [2]
+    /// Set while the Record screen is showing; snapshots are only built then.
+    @ObservationIgnored var isDisplayed = false {
+        didSet {
+            // Catch up straight away instead of waiting for the next publish tick.
+            if isDisplayed && !oldValue && publishTask != nil { publish() }
+        }
+    }
+    /// Streams the patch has on by default, which Start turns back on. Nil until battery
+    /// monitoring has switched them off (or if that failed).
+    @ObservationIgnored private var defaultStreamMask: UInt16?
+    private static let batteryBit = UInt16(1) << UInt16(Argus.Stream.battery.rawValue)
 
     private struct PendingCommand {
         let opcode: UInt8
@@ -131,7 +149,47 @@ final class ArgusRecorder {
     }
 
     var canStart: Bool {
-        session.state == .connected && hasArgusService && !isActive
+        session.state == .connected && hasArgusService && !isActive && !isPreparing
+    }
+
+    // MARK: - Battery monitoring
+
+    /// Turns every stream except BATTERY off, so a connected patch reports its battery
+    /// without streaming sensor data. Called once per connection, when the Argus service appears.
+    func startMonitoring() {
+        guard !monitoringStarted, hasArgusService, !isActive else { return }
+        monitoringStarted = true
+        isPreparing = true
+        Task {
+            defer { isPreparing = false }
+            do {
+                try await subscribeControl()
+                guard let data = session.characteristic(Argus.dataCBUUID) else { return }
+                // Subscribing to Data starts the patch's default streams; note which they
+                // are so Start can turn them back on, then stop all but BATTERY.
+                try await setNotify(true, for: data)
+                let descs = Argus.decodeStreamDescs(try await send(.getStreams).payload)
+                var mask: UInt16 = 0
+                for desc in descs where desc.enabled && desc.stream < 16 {
+                    mask |= 1 << UInt16(desc.stream)
+                }
+                defaultStreamMask = mask | Self.batteryBit
+                if mask & Self.batteryBit == 0 {
+                    try await sendStreamMask(.start, Self.batteryBit)
+                }
+                try await sendStreamMask(.stop, ~Self.batteryBit)
+            } catch {
+                // Not fatal: Start falls back to subscribing to Data as before.
+                defaultStreamMask = nil
+            }
+        }
+    }
+
+    /// START or STOP with a u16 stream bitmask.
+    private func sendStreamMask(_ cmd: Argus.Cmd, _ mask: UInt16) async throws {
+        var payload = Data()
+        payload.appendLE(mask)
+        _ = try await send(cmd, payload: payload)
     }
 
     // MARK: - Start / stop
@@ -146,7 +204,15 @@ final class ArgusRecorder {
         phase = .stopping
         acceptingData = false
         Task {
-            if let data = session.characteristic(Argus.dataCBUUID) {
+            if defaultStreamMask != nil {
+                // Back to battery-only monitoring; unsubscribe only if that fails.
+                do {
+                    try await sendStreamMask(.stop, ~Self.batteryBit)
+                } catch {
+                    defaultStreamMask = nil
+                }
+            }
+            if defaultStreamMask == nil, let data = session.characteristic(Argus.dataCBUUID) {
                 try? await setNotify(false, for: data)
             }
             finishRecording()
@@ -182,16 +248,21 @@ final class ArgusRecorder {
 
             phase = .starting("Reading montage…")
             montage = try Argus.Montage.decode(try await send(.getMontage).payload)
+            gains = montage?.gains() ?? [2]
 
-            phase = .starting("Reading streams…")
-            streamDescs = Argus.decodeStreamDescs(try await send(.getStreams).payload)
-
-            // Subscribing to Data is what starts the sensors sending.
-            phase = .starting("Subscribing to Data…")
+            // Subscribing to Data is what starts the sensors sending. With battery monitoring
+            // Data is already subscribed, so START turns the default streams back on instead.
+            phase = .starting("Starting streams…")
             epochAccumulator = EpochAccumulator()
             epochStart = .now
             acceptingData = true
             try await setNotify(true, for: data)
+            if let mask = defaultStreamMask {
+                try await sendStreamMask(.start, mask)
+            }
+
+            phase = .starting("Reading streams…")
+            streamDescs = Argus.decodeStreamDescs(try await send(.getStreams).payload)
 
             startedAt = epochStart
             phase = .streaming
@@ -267,6 +338,7 @@ final class ArgusRecorder {
 
     /// Reads the montage in force on the device.
     func readMontage() async throws -> Argus.Montage {
+        guard !isPreparing else { throw RecorderError.busy }
         try await subscribeControl()
         return try Argus.Montage.decode(try await send(.getMontage).payload)
     }
@@ -275,6 +347,7 @@ final class ArgusRecorder {
     /// Refused while recording: the recorder decodes EEG with the montage read at start.
     func writeMontage(_ montage: Argus.Montage) async throws -> Argus.Montage {
         guard !isActive else { throw RecorderError.recording }
+        guard !isPreparing else { throw RecorderError.busy }
         try await subscribeControl()
         _ = try await send(.setMontage, payload: montage.encode(), timeout: .seconds(6))
         return try Argus.Montage.decode(try await send(.getMontage).payload)
@@ -320,14 +393,22 @@ final class ArgusRecorder {
     // MARK: - Data packets
 
     private func handleData(_ data: Data) {
+        // Outside a recording only BATTERY frames matter; skip anything else before decoding
+        // (byte 0 is the stream id).
+        guard acceptingData || data.first == Argus.Stream.battery.rawValue else { return }
+        guard let packet = Argus.decodePacket(data), let kind = packet.kind else {
+            if acceptingData { malformedCount += 1 }
+            return
+        }
+        if kind == .battery, packet.channels > 0,
+           let reading = try? Argus.decodeBattery(packet.row(packet.frames - 1)),
+           reading != latestBattery {
+            latestBattery = reading
+        }
         guard acceptingData else { return }
         // Also roll epochs here: in the background the app only runs when BLE data
         // wakes it, so the publish loop's timer can't be relied on.
         rollEpochIfDue(now: .now)
-        guard let packet = Argus.decodePacket(data), let kind = packet.kind else {
-            malformedCount += 1
-            return
-        }
         let state = states[kind] ?? {
             let new = StreamState(stream: kind, baseUs: startDeviceUs)
             states[kind] = new
@@ -366,29 +447,31 @@ final class ArgusRecorder {
         state.frames += packet.frames
         state.channels = packet.channels
         guard packet.channels > 0 else { return }
-        state.latest = Array(packet.row(packet.frames - 1))
+        // A slice shares the packet's storage; it's only copied when published.
+        state.latest = packet.row(packet.frames - 1)
 
-        let gains = montage?.gains() ?? [2]
         let rateHz = periodUs > 0 ? 1e6 / periodUs : 1
         let plotStep = max(1, Int(rateHz * plotWindowS / Double(maxPlotPoints)))
         let startS = Double(startDeviceUs) / 1e6
+        let plotChannels = Self.plotChannelCount(kind, channels: packet.channels)
+        if plotChannels > 0 {
+            // Room for one plot window at this rate and decimation, plus a little slack.
+            let capacity = min(Int((rateHz * plotWindowS / Double(plotStep)).rounded(.up)) + 2, 4 * maxPlotPoints)
+            if state.plot.count != plotChannels || state.plot.first?.capacity != capacity {
+                state.plot = Array(repeating: PlotRing(capacity: capacity), count: plotChannels)
+            }
+        }
 
         for f in 0..<packet.frames {
             let row = packet.row(f)
-            let frameUs = Double(tDev) + Double(f) * periodUs
 
-            // Live plot (decimated).
-            if let plotValues = plotValues(kind, row: row, gains: gains) {
+            // Live plot, decimated: count first, so skipped frames cost nothing.
+            if plotChannels > 0 {
                 state.plotCounter += 1
                 if state.plotCounter >= plotStep {
                     state.plotCounter = 0
-                    if state.plot.count != plotValues.count {
-                        state.plot = Array(repeating: [], count: plotValues.count)
-                    }
-                    let t = frameUs / 1e6 - startS
-                    for (i, value) in plotValues.enumerated() {
-                        state.plot[i].append((t, value))
-                    }
+                    let t = (Double(tDev) + Double(f) * periodUs) / 1e6 - startS
+                    appendPlotPoint(kind, row: row, t: t, to: state)
                 }
             }
 
@@ -405,26 +488,28 @@ final class ArgusRecorder {
         if let lastT = state.plot.first?.last?.t {
             let cutoff = lastT - plotWindowS
             for i in state.plot.indices {
-                if let keepFrom = state.plot[i].firstIndex(where: { $0.t >= cutoff }), keepFrom > 0 {
-                    state.plot[i].removeFirst(keepFrom)
-                }
+                state.plot[i].dropOlder(than: cutoff)
             }
         }
     }
 
-    /// Values to plot for one frame, or nil if the stream isn't plotted.
-    private func plotValues(_ kind: Argus.Stream, row: ArraySlice<Int>, gains: [Int]) -> [Double]? {
+    /// How many channels of a stream are plotted: EEG and PPG all, IMU the accelerometer only.
+    private static func plotChannelCount(_ kind: Argus.Stream, channels: Int) -> Int {
         switch kind {
-        case .eeg:
-            return row.enumerated().map { i, code in
-                Argus.eegCodeToUV(code, gain: Double(gains[min(i, gains.count - 1)]))
-            }
-        case .ppg:
-            return row.map(Double.init)
-        case .imu:
-            return row.prefix(3).map(Double.init)     // accelerometer, milli-g
-        default:
-            return nil
+        case .eeg, .ppg: channels
+        case .imu: min(channels, 3)     // accelerometer, milli-g
+        default: 0
+        }
+    }
+
+    /// Adds one frame's plotted values, converting EEG codes to microvolts.
+    private func appendPlotPoint(_ kind: Argus.Stream, row: ArraySlice<Int>, t: Double, to state: StreamState) {
+        for i in state.plot.indices {
+            let code = row[row.startIndex + i]
+            let value = kind == .eeg
+                ? Argus.eegCodeToUV(code, gain: Double(gains[min(i, gains.count - 1)]))
+                : Double(code)
+            state.plot[i].append((t, value))
         }
     }
 
@@ -446,13 +531,13 @@ final class ArgusRecorder {
         publishTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                // Building plot snapshots is wasted work nobody can see while
-                // backgrounded or locked; skip it to stay within background CPU limits.
-                if !Self.isInBackground {
+                // Snapshots (stats, charts) are only built while the Record screen is showing
+                // and the app is in the foreground; epochs keep closing regardless.
+                if isDisplayed && !Self.isInBackground {
                     publish()
                 }
                 rollEpochIfDue(now: .now)
-                try? await Task.sleep(for: .milliseconds(100))
+                try? await Task.sleep(for: .milliseconds(250))
             }
         }
     }
@@ -475,10 +560,15 @@ final class ArgusRecorder {
                 let removeMean = state.stream == .eeg || state.stream == .ppg
                 let labels = plotLabels(for: state.stream, count: state.plot.count)
                 var samples: [PlotSample] = []
-                for (i, points) in state.plot.enumerated() {
-                    let mean = removeMean && !points.isEmpty
-                        ? points.reduce(0) { $0 + $1.v } / Double(points.count) : 0
-                    for point in points {
+                samples.reserveCapacity(state.plot.reduce(0) { $0 + $1.count })
+                for (i, ring) in state.plot.enumerated() {
+                    var mean = 0.0
+                    if removeMean && !ring.isEmpty {
+                        var sum = 0.0
+                        ring.forEach { sum += $0.v }
+                        mean = sum / Double(ring.count)
+                    }
+                    ring.forEach { point in
                         samples.append(PlotSample(id: samples.count, channel: labels[i], t: point.t, value: point.v - mean))
                     }
                 }
@@ -494,7 +584,7 @@ final class ArgusRecorder {
                     timeGaps: state.timeGaps,
                     measuredRateHz: measured,
                     nominalRateHz: streamDescs.first { $0.stream == Int(state.stream.rawValue) }?.rateHz,
-                    latest: state.latest,
+                    latest: Array(state.latest),
                     plot: samples)
             }
     }
@@ -568,8 +658,8 @@ private final class StreamState {
     var timeGaps = 0
     var lastSeq: UInt16?
     var nextExpectedUs: UInt64?
-    var latest: [Int] = []
-    var plot: [[(t: Double, v: Double)]] = []
+    var latest: ArraySlice<Int> = []
+    var plot: [PlotRing] = []
     var plotCounter = 0
     var rateHistory: [(time: Date, frames: Int)] = []
 
@@ -579,11 +669,63 @@ private final class StreamState {
     }
 }
 
+/// Fixed-capacity FIFO of plot points for one channel. Dropping old points moves an index
+/// instead of shifting the array, so trimming the plot window is cheap on every packet.
+private struct PlotRing {
+    typealias Point = (t: Double, v: Double)
+
+    private var storage: [Point]
+    private var head = 0            // index of the oldest point
+    private(set) var count = 0
+
+    init(capacity: Int) {
+        storage = Array(repeating: (t: 0, v: 0), count: max(capacity, 1))
+    }
+
+    var capacity: Int { storage.count }
+    var isEmpty: Bool { count == 0 }
+    var last: Point? { count > 0 ? storage[(head + count - 1) % storage.count] : nil }
+
+    /// Appends a point, overwriting the oldest when full.
+    mutating func append(_ point: Point) {
+        if count == storage.count {
+            storage[head] = point
+            head = (head + 1) % storage.count
+        } else {
+            storage[(head + count) % storage.count] = point
+            count += 1
+        }
+    }
+
+    /// Drops points older than `cutoff`. Points arrive in time order, so they're all at the front.
+    mutating func dropOlder(than cutoff: Double) {
+        while count > 0 && storage[head].t < cutoff {
+            head = (head + 1) % storage.count
+            count -= 1
+        }
+    }
+
+    /// Visits the points oldest first.
+    func forEach(_ body: (Point) -> Void) {
+        for i in 0..<count {
+            body(storage[(head + i) % storage.count])
+        }
+    }
+}
+
 /// Keeps one recorder per connected patch, outside the view hierarchy so recording
-/// continues while navigating.
+/// continues while navigating. Observable so the home screen notices new recorders.
 @MainActor
+@Observable
 final class RecordingManager {
     private var recorders: [UUID: ArgusRecorder] = [:]
+
+    /// Set by the Record screen while it's showing; recorders only build snapshots then.
+    @ObservationIgnored var isRecordScreenVisible = false {
+        didSet {
+            for recorder in recorders.values { recorder.isDisplayed = isRecordScreenVisible }
+        }
+    }
 
     /// The recorder last used for a device, even if it has since disconnected.
     func existingRecorder(for id: UUID) -> ArgusRecorder? {
@@ -597,6 +739,7 @@ final class RecordingManager {
         }
         // New connection (or first use): start fresh.
         let recorder = ArgusRecorder(session: session)
+        recorder.isDisplayed = isRecordScreenVisible
         recorders[id] = recorder
         return recorder
     }

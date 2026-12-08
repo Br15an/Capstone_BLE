@@ -17,6 +17,8 @@ struct ContentView: View {
     @State private var recordings = RecordingManager()
     @State private var path: [Route] = []
     @AppStorage(PatchNames.storageKey) private var patchNamesStorage = PatchNames.defaultStorage
+    @AppStorage(PatchNames.countKey) private var patchCount = PatchNames.defaultCount
+    @AppStorage(BLEManager.logReceivedDataKey) private var logReceivedData = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -75,12 +77,21 @@ struct ContentView: View {
         ) {
             Button("OK", role: .cancel) {}
         }
+        .onChange(of: logReceivedData, initial: true) { _, enabled in
+            ble.logsReceivedData = enabled
+        }
+        .task {
+            // Every connected Argus patch reports its battery, recording or not.
+            ble.onArgusServiceReady = { [recordings] session in
+                recordings.recorder(for: session).startMonitoring()
+            }
+        }
     }
 
     /// One icon per connected device; patches get a distinct icon.
     private var connectedDevices: some View {
         let sessions = ble.connectedSessions
-        let patchNames = PatchNames.decode(patchNamesStorage)
+        let patchNames = PatchNames.active(patchNamesStorage, count: patchCount)
         return VStack(spacing: 12) {
             Text(sessions.isEmpty ? "No devices connected" : "\(sessions.count) connected")
                 .font(.subheadline)
@@ -90,13 +101,51 @@ struct ContentView: View {
                     let isPatch = PatchNames.matches(session.name, in: patchNames)
                     VStack(spacing: 4) {
                         Image(systemName: isPatch ? "bandage.fill" : "dot.radiowaves.left.and.right")
-                            .font(.title)
+                            .font(isPatch ? .system(size: 48) : .title)
                             .foregroundStyle(isPatch ? Color.accentColor : .secondary)
-                        Text(session.name)
-                            .font(.caption2)
-                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Text(session.name)
+                                .lineLimit(1)
+                            if isPatch {
+                                HomeBatteryBadge(reading: battery(for: session))
+                            }
+                        }
+                        .font(.caption2)
+                        // Take the full width the name and battery need instead of truncating.
+                        .fixedSize()
                     }
-                    .frame(width: 64)
+                    .frame(minWidth: isPatch ? 80 : 64)
+                }
+            }
+        }
+    }
+
+    /// Latest battery frame for this connection; a recorder from an earlier connection doesn't count.
+    private func battery(for session: PeripheralSession) -> Argus.BatteryReading? {
+        guard let recorder = recordings.existingRecorder(for: session.peripheral.identifier),
+              recorder.session === session else { return nil }
+        return recorder.latestBattery
+    }
+}
+
+/// Battery level and a small charging bolt from a patch's latest BATTERY frame.
+/// Shows nothing until a frame arrives, or when it has neither a known level nor charging.
+private struct HomeBatteryBadge: View {
+    let reading: Argus.BatteryReading?
+
+    var body: some View {
+        if let reading, reading.knownPercent != nil || reading.isCharging {
+            HStack(spacing: 2) {
+                if let percent = reading.knownPercent {
+                    Image(systemName: Argus.BatteryReading.symbolName(percent: percent))
+                        .foregroundStyle(percent <= 20 ? .red : .green)
+                    Text("\(percent)%")
+                        .monospacedDigit()
+                }
+                if reading.isCharging {
+                    Image(systemName: "bolt.fill")
+                        .foregroundStyle(.green)
+                        .accessibilityLabel("Charging")
                 }
             }
         }

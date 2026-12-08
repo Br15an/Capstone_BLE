@@ -5,6 +5,7 @@ import CoreBluetooth
 struct DeviceView: View {
     let ble: BLEManager
     let device: DiscoveredDevice
+    @AppStorage(BLEManager.logReceivedDataKey) private var logReceivedData = false
 
     private var session: PeripheralSession? {
         ble.sessions[device.id]
@@ -55,6 +56,10 @@ struct DeviceView: View {
                         Spacer()
                         Button("Clear") { session.clearLog() }
                             .font(.caption)
+                    }
+                } footer: {
+                    if !logReceivedData {
+                        Text("Only reads are shown. Turn on \"Log received data\" in Connect a Patch › Settings to also log notifications.")
                     }
                 }
             }

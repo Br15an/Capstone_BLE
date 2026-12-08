@@ -47,9 +47,26 @@ final class BLEManager: NSObject {
     private(set) var sessions: [UUID: PeripheralSession] = [:]
     /// Name of a device that failed to connect; the UI shows an alert and clears it.
     var failedConnectionName: String?
+    /// True while `pair(names:)` is scanning and connecting.
+    private(set) var isPairing = false
+    /// Result of a pairing that didn't find every patch; the UI shows an alert and clears it.
+    var pairingMessage: String?
+    /// Called once per connection when a session's Argus Data and Control characteristics are found.
+    @ObservationIgnored var onArgusServiceReady: ((PeripheralSession) -> Void)?
+
+    /// UserDefaults key for the "Log received data" setting.
+    static let logReceivedDataKey = "logReceivedData"
+    /// Whether sessions log every notification for the Advanced page. Off by default: while
+    /// recording that is hundreds of log entries a second.
+    @ObservationIgnored var logsReceivedData = false {
+        didSet {
+            for session in sessions.values { session.logsReceivedData = logsReceivedData }
+        }
+    }
 
     private var central: CBCentralManager!
     private let connectTimeout: Duration = .seconds(10)
+    private let pairTimeout: Duration = .seconds(10)
 
     override init() {
         super.init()
@@ -97,6 +114,8 @@ final class BLEManager: NSObject {
     func connect(_ device: DiscoveredDevice) {
         guard state(for: device.id) == .disconnected else { return }
         let session = PeripheralSession(peripheral: device.peripheral, name: device.name)
+        session.onArgusReady = { [weak self] in self?.onArgusServiceReady?($0) }
+        session.logsReceivedData = logsReceivedData
         session.state = .connecting
         sessions[device.id] = session
         central.connect(device.peripheral)
@@ -119,6 +138,76 @@ final class BLEManager: NSObject {
             session.handleDisconnect(error: nil)
         }
         central.cancelPeripheralConnection(session.peripheral)
+    }
+
+    // MARK: - Pairing
+
+    /// Scans for up to 10 s and connects one patch per name, strongest signal first. Patches
+    /// already connected count toward their name. Stops as soon as every name has a patch;
+    /// otherwise sets `pairingMessage` with how many are missing.
+    func pair(names: [String]) {
+        guard bluetoothState == .poweredOn, !isPairing, !names.isEmpty else { return }
+        isPairing = true
+        pairingMessage = nil
+        startScan()
+        Task { [weak self] in
+            guard let self else { return }
+            let deadline = ContinuousClock.now + pairTimeout
+            var attempted: Set<UUID> = []
+            var found = 0
+            while true {
+                let claimed = claimPatches(for: names, excludingFailed: attempted)
+                found = claimed.count
+                for device in claimed where state(for: device.id) == .disconnected {
+                    attempted.insert(device.id)
+                    connect(device)
+                }
+                if found == names.count || ContinuousClock.now >= deadline || bluetoothState != .poweredOn {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            stopScan()
+            isPairing = false
+            if found < names.count {
+                pairingMessage = "Missing \(names.count - found) of \(names.count) patches, "
+                    + "configure names in settings and check other devices in range"
+            }
+        }
+    }
+
+    /// True when every name has its own connected patch (two "Argusis" names need two patches).
+    func isFullyPaired(names: [String]) -> Bool {
+        var used: Set<UUID> = []
+        for name in names {
+            guard let session = connectedSessions.first(where: {
+                !used.contains($0.peripheral.identifier) && PatchNames.matches($0.name, in: [name])
+            }) else { return false }
+            used.insert(session.peripheral.identifier)
+        }
+        return !names.isEmpty
+    }
+
+    /// Gives each name the strongest unclaimed device advertising it. Connected (or connecting)
+    /// devices go first so they keep their place; devices this pairing already tried and that
+    /// are disconnected again (connection failed) are skipped.
+    private func claimPatches(for names: [String], excludingFailed attempted: Set<UUID>) -> [DiscoveredDevice] {
+        let candidates = sortedDevices
+            .filter { !(attempted.contains($0.id) && state(for: $0.id) == .disconnected) }
+            .sorted { a, b in
+                let aLinked = state(for: a.id) != .disconnected
+                let bLinked = state(for: b.id) != .disconnected
+                return aLinked != bLinked ? aLinked : a.rssi > b.rssi
+            }
+        var claimed: [DiscoveredDevice] = []
+        var used: Set<UUID> = []
+        for name in names {
+            if let match = candidates.first(where: { !used.contains($0.id) && PatchNames.matches($0.name, in: [name]) }) {
+                used.insert(match.id)
+                claimed.append(match)
+            }
+        }
+        return claimed
     }
 }
 
@@ -212,6 +301,11 @@ final class PeripheralSession: NSObject {
     fileprivate(set) var state: ConnectionState = .disconnected
     /// Cancels a pending connection attempt that takes too long.
     @ObservationIgnored fileprivate var timeoutTask: Task<Void, Never>?
+    /// Called once, when both Argus Data and Control characteristics have been discovered.
+    @ObservationIgnored fileprivate var onArgusReady: ((PeripheralSession) -> Void)?
+    @ObservationIgnored private var reportedArgusReady = false
+    /// When false, notifications skip `latestValues` and `log`; explicit reads are still recorded.
+    @ObservationIgnored var logsReceivedData = false
     private(set) var services: [CBService] = []
     /// Characteristics keyed by their parent service UUID.
     private(set) var characteristics: [CBUUID: [CBCharacteristic]] = [:]
@@ -299,6 +393,11 @@ extension PeripheralSession: CBPeripheralDelegate {
         MainActor.assumeIsolated {
             if let message { lastError = message }
             characteristics[service.uuid] = service.characteristics ?? []
+            if !reportedArgusReady, characteristic(Argus.dataCBUUID) != nil,
+               characteristic(Argus.ctrlCBUUID) != nil {
+                reportedArgusReady = true
+                onArgusReady?(self)
+            }
         }
     }
 
@@ -341,11 +440,14 @@ extension PeripheralSession: CBPeripheralDelegate {
         MainActor.assumeIsolated {
             if let message { lastError = message }
             guard let data = characteristic.value else { return }
-            let value = ReceivedValue(characteristic: characteristic.uuid, data: data, date: .now)
-            latestValues[characteristic.uuid] = value
-            log.insert(value, at: 0)
-            if log.count > maxLogEntries {
-                log.removeLast(log.count - maxLogEntries)
+            // Logging every notification is costly while streaming, so it's a setting.
+            if logsReceivedData || !characteristic.isNotifying {
+                let value = ReceivedValue(characteristic: characteristic.uuid, data: data, date: .now)
+                latestValues[characteristic.uuid] = value
+                log.insert(value, at: 0)
+                if log.count > maxLogEntries {
+                    log.removeLast(log.count - maxLogEntries)
+                }
             }
             observer?.session(self, didReceive: data, from: characteristic.uuid)
         }

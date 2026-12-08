@@ -1,17 +1,36 @@
 import SwiftUI
 
-/// Storage helpers for the list of device names treated as "Patches".
-/// Names are persisted in UserDefaults as a single newline-separated string.
+/// Storage helpers for the device names treated as "Patches".
+/// All four names are persisted in UserDefaults as one newline-separated string; the
+/// patch count (set by the slider on the Connect a Patch screen) decides how many are in use.
 enum PatchNames {
     static let storageKey = "patchNames"
-    static let defaultStorage = "Argusis"
+    static let countKey = "patchCount"
     static let maxCount = 4
+    static let defaultCount = 1
+    /// Box 1 defaults to the firmware's advertised name, the others to "patch 2"…"patch 4".
+    static let defaultNames = ["Argusis", "patch 2", "patch 3", "patch 4"]
+    static let defaultStorage = encode(defaultNames)
 
+    /// All four stored names. Older versions stored fewer, so missing ones get their default.
     static func decode(_ storage: String) -> [String] {
-        guard !storage.isEmpty else { return [] }
-        return storage
+        var names = storage.isEmpty ? [] : storage
             .split(separator: "\n", omittingEmptySubsequences: false)
             .map(String.init)
+        names = Array(names.prefix(maxCount))
+        while names.count < maxCount {
+            names.append(defaultNames[names.count])
+        }
+        return names
+    }
+
+    /// The names in use: the first `count` of them.
+    static func active(_ storage: String, count: Int) -> [String] {
+        Array(decode(storage).prefix(clampedCount(count)))
+    }
+
+    static func clampedCount(_ count: Int) -> Int {
+        min(max(count, 1), maxCount)
     }
 
     static func encode(_ names: [String]) -> String {
@@ -28,42 +47,40 @@ enum PatchNames {
     }
 }
 
+/// One name box per patch, as many as the patch-count slider is set to.
 struct PatchSettingsView: View {
     @AppStorage(PatchNames.storageKey) private var storage = PatchNames.defaultStorage
+    @AppStorage(PatchNames.countKey) private var patchCount = PatchNames.defaultCount
+    @AppStorage(BLEManager.logReceivedDataKey) private var logReceivedData = false
     @Environment(\.dismiss) private var dismiss
-    @State private var entries: [Entry] = []
-
-    /// Wraps each name with a stable identity so text fields keep focus while editing.
-    struct Entry: Identifiable {
-        let id = UUID()
-        var name: String
-    }
+    @State private var names = PatchNames.defaultNames
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    ForEach($entries) { $entry in
-                        TextField("Device name", text: $entry.name)
+                    ForEach(0..<PatchNames.clampedCount(patchCount), id: \.self) { i in
+                        TextField("Patch \(i + 1) name", text: $names[i])
                             .autocorrectionDisabled()
-                    }
-                    .onDelete { entries.remove(atOffsets: $0) }
-
-                    if entries.count < PatchNames.maxCount {
-                        Button("Add Name") {
-                            entries.append(Entry(name: ""))
-                        }
                     }
                 } header: {
                     Text("Patch Device Names")
                 } footer: {
-                    Text("Devices advertising one of these names (case-insensitive) are shown under Patches. Up to \(PatchNames.maxCount) names. Swipe to delete.")
+                    Text("Pair connects one patch per name, strongest signal first. To connect several patches with the same name, enter it in each box. Names are matched ignoring case. Set the number of patches on the Connect a Patch screen.")
                 }
 
                 Section {
                     Button("Reset to Default") {
-                        entries = PatchNames.decode(PatchNames.defaultStorage).map { Entry(name: $0) }
+                        names = PatchNames.defaultNames
                     }
+                }
+
+                Section {
+                    Toggle("Log received data", isOn: $logReceivedData)
+                } header: {
+                    Text("Debugging")
+                } footer: {
+                    Text("Keeps every notification for the device's Advanced page. This costs processing while recording, so leave it off unless you're debugging.")
                 }
             }
             .navigationTitle("Settings")
@@ -73,9 +90,9 @@ struct PatchSettingsView: View {
                 }
             }
             .onAppear {
-                entries = PatchNames.decode(storage).map { Entry(name: $0) }
+                names = PatchNames.decode(storage)
             }
-            .onChange(of: entries.map(\.name)) { _, names in
+            .onChange(of: names) { _, names in
                 storage = PatchNames.encode(names)
             }
         }

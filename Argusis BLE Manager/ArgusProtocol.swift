@@ -231,7 +231,7 @@ extension Argus {
         }
     }
 
-    static func unpackValues(_ bytes: [UInt8], from start: Int, count: Int, width: Int, signed: Bool) -> [Int] {
+    static func unpackValues(_ bytes: UnsafeRawBufferPointer, from start: Int, count: Int, width: Int, signed: Bool) -> [Int] {
         var out = [Int]()
         out.reserveCapacity(count)
         switch width {
@@ -266,29 +266,31 @@ extension Argus {
     }
 
     /// Decode one Data notification. Returns nil if it is malformed.
+    /// Reads the notification's bytes in place (this runs for every packet, so it avoids
+    /// copying them into an array first).
     static func decodePacket(_ data: Data) -> Packet? {
-        let bytes = [UInt8](data)
-        guard bytes.count >= packetHeaderSize else { return nil }
-        var r = ByteReader(bytes)
-        guard let stream = try? r.read(UInt8.self),
-              let flags = try? r.read(UInt8.self),
-              let seq = try? r.read(UInt16.self),
-              let tUs = try? r.read(UInt32.self),
-              let periodUs = try? r.read(UInt32.self),
-              let frames = try? r.read(UInt16.self)
-        else { return nil }
+        guard data.count >= packetHeaderSize else { return nil }
+        return data.withUnsafeBytes { bytes -> Packet? in
+            // Header `<BBHIIH`: stream, flags, seq, t_us, period_us, frames.
+            let stream = bytes[0]
+            let flags = bytes[1]
+            let seq = UInt16(littleEndian: bytes.loadUnaligned(fromByteOffset: 2, as: UInt16.self))
+            let tUs = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
+            let periodUs = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: 8, as: UInt32.self))
+            let frames = UInt16(littleEndian: bytes.loadUnaligned(fromByteOffset: 12, as: UInt16.self))
 
-        guard let kind = Stream(rawValue: stream), frames > 0 else { return nil }
-        let width = kind.valueBytes
-        let payloadCount = bytes.count - packetHeaderSize
-        let (frameBytes, rem) = payloadCount.quotientAndRemainder(dividingBy: Int(frames))
-        guard rem == 0, frameBytes % width == 0 else { return nil }
-        let channels = frameBytes / width
+            guard let kind = Stream(rawValue: stream), frames > 0 else { return nil }
+            let width = kind.valueBytes
+            let payloadCount = bytes.count - packetHeaderSize
+            let (frameBytes, rem) = payloadCount.quotientAndRemainder(dividingBy: Int(frames))
+            guard rem == 0, frameBytes % width == 0 else { return nil }
+            let channels = frameBytes / width
 
-        let values = unpackValues(bytes, from: packetHeaderSize, count: Int(frames) * channels,
-                                  width: width, signed: !kind.isUnsigned)
-        return Packet(stream: stream, flags: flags, seq: seq, tUs: tUs, periodUs: periodUs,
-                      frames: Int(frames), channels: channels, values: values)
+            let values = unpackValues(bytes, from: packetHeaderSize, count: Int(frames) * channels,
+                                      width: width, signed: !kind.isUnsigned)
+            return Packet(stream: stream, flags: flags, seq: seq, tUs: tUs, periodUs: periodUs,
+                          frames: Int(frames), channels: channels, values: values)
+        }
     }
 
     /// The Info characteristic (8 bytes).
@@ -442,7 +444,7 @@ extension Argus {
 
 extension Argus {
     /// One BATTERY frame (4 x uint8), as BLE_PROTOCOL.md describes.
-    struct BatteryReading {
+    struct BatteryReading: Equatable {
         let status: Int         // 0 off, 1 charging, 2 done, 3 fault
         let percent: Int?       // nil when the level is unknown (0xFF)
         let chargerInput: Bool

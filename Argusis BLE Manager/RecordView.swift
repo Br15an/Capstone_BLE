@@ -7,9 +7,10 @@ struct RecordView: View {
     let ble: BLEManager
     let recordings: RecordingManager
     @AppStorage(PatchNames.storageKey) private var patchNamesStorage = PatchNames.defaultStorage
+    @AppStorage(PatchNames.countKey) private var patchCount = PatchNames.defaultCount
 
     private var patchSessions: [PeripheralSession] {
-        let names = PatchNames.decode(patchNamesStorage)
+        let names = PatchNames.active(patchNamesStorage, count: patchCount)
         return ble.connectedSessions.filter { PatchNames.matches($0.name, in: names) }
     }
 
@@ -29,6 +30,9 @@ struct RecordView: View {
             }
         }
         .navigationTitle("Record")
+        // Recorders only build stats and charts while this screen is showing.
+        .onAppear { recordings.isRecordScreenVisible = true }
+        .onDisappear { recordings.isRecordScreenVisible = false }
     }
 }
 
@@ -53,7 +57,7 @@ private struct PatchRecordSection: View {
                 }
             }
 
-            BatteryLine(percent: batteryPercent)
+            BatteryLine(reading: recorder.latestBattery)
 
             if let startedAt = recorder.startedAt {
                 StartedLine(startedAt: startedAt, isRunning: recorder.phase == .streaming)
@@ -103,14 +107,6 @@ private struct PatchRecordSection: View {
         }
     }
 
-    /// Latest battery level, or nil if no battery frame yet or the level is unknown.
-    private var batteryPercent: Int? {
-        guard let snapshot = recorder.snapshots.first(where: { $0.stream == .battery }),
-              let battery = try? Argus.decodeBattery(snapshot.latest),
-              !battery.levelUnknown else { return nil }
-        return battery.percent
-    }
-
     @ViewBuilder
     private var statusText: some View {
         switch recorder.phase {
@@ -133,27 +129,69 @@ private struct PatchRecordSection: View {
     }
 }
 
-/// "Battery: 34% [bar]", or "Battery NA" when the level is unknown.
+/// "Battery: 34% [bar]", or "Battery NA" when the level is unknown, followed by the
+/// charger state from the same BATTERY frame.
 private struct BatteryLine: View {
-    let percent: Int?
+    let reading: Argus.BatteryReading?
+
+    private var percent: Int? { reading?.knownPercent }
 
     var body: some View {
-        if let percent {
-            HStack(spacing: 6) {
-                Text("Battery: \(percent)%")
-                Image(systemName: Self.symbol(for: percent))
-                    .foregroundStyle(percent <= 20 ? .red : .green)
+        HStack(spacing: 12) {
+            if let percent {
+                HStack(spacing: 6) {
+                    Text("Battery: \(percent)%")
+                    Image(systemName: Argus.BatteryReading.symbolName(percent: percent))
+                        .foregroundStyle(percent <= 20 ? .red : .green)
+                }
+                .font(.subheadline.monospacedDigit())
+            } else {
+                Text("Battery: NA")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             }
-            .font(.subheadline.monospacedDigit())
-        } else {
-            Text("Battery: NA")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+            if let reading {
+                chargeLabel(reading)
+                    .font(.caption)
+            }
         }
     }
 
+    /// Charging state: BATTERY byte 0 (status) and byte 2 bit 0 (charger input present).
+    @ViewBuilder
+    private func chargeLabel(_ reading: Argus.BatteryReading) -> some View {
+        switch reading.status {
+        case 1:
+            Label("Charging", systemImage: "bolt.fill")
+                .foregroundStyle(.green)
+        case 2:
+            Label("Charged", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+        case 3:
+            Label("Charge fault", systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red)
+        default:
+            if reading.chargerInput {
+                // Plugged in but the charger is off, e.g. paused because the board is too warm or cold.
+                Label("Plugged in, not charging", systemImage: "powerplug")
+                    .foregroundStyle(.orange)
+            } else {
+                Label("Not charging", systemImage: "bolt.slash")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+extension Argus.BatteryReading {
+    /// Level known from this frame: nil when the patch reports it as unknown.
+    var knownPercent: Int? { levelUnknown ? nil : percent }
+
+    /// True while the charger is actively charging (status byte 1).
+    var isCharging: Bool { status == 1 }
+
     /// Nearest of the SF Symbols battery levels (0, 25, 50, 75, 100 %).
-    private static func symbol(for percent: Int) -> String {
+    static func symbolName(percent: Int) -> String {
         let step = min(max(Int((Double(percent) / 25).rounded()), 0), 4) * 25
         return "battery.\(step)percent"
     }
