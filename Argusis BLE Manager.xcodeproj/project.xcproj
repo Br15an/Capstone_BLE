@@ -13,13 +13,13 @@
   "files": [
     {
       "kind": "folder",
-      "path": "MyApp",
+      "path": "Argusis BLE Manager",
       "target-membership": [
-        "MyApp",
+        "Argusis BLE Manager",
       ],
       "membership-exceptions": [
         {
-          "target": "MyApp",
+          "target": "Argusis BLE Manager",
           "exclusions": [
             "Info.plist",
           ],
@@ -35,7 +35,7 @@
   ],
   "targets": [
     {
-      "name": "MyApp",
+      "name": "Argusis BLE Manager",
       "id": "000000000000000100000000",
       "product": "Products/Argusis BLE Manager.app",
       "product-type": "application",
@@ -52,7 +52,7 @@
         "ENABLE_PREVIEWS": "YES",
         "ENABLE_USER_SELECTED_FILES": "readonly",
         "GENERATE_INFOPLIST_FILE": "YES",
-        "INFOPLIST_FILE": "MyApp/Info.plist",
+        "INFOPLIST_FILE": "Argusis BLE Manager/Info.plist",
         "INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription": "This app uses Bluetooth to discover and connect to BLE devices.",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]": "YES",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]": "YES",

@@ -1,6 +1,9 @@
 import Foundation
 import CoreBluetooth
 import Observation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 extension Argus {
     static let dataCBUUID = CBUUID(string: dataUUID)
@@ -42,6 +45,7 @@ enum RecorderError: LocalizedError {
     case write(String)
     case disconnected
     case busy
+    case recording
 
     var errorDescription: String? {
         switch self {
@@ -51,6 +55,7 @@ enum RecorderError: LocalizedError {
         case .write(let message): "Write failed: \(message)"
         case .disconnected: "Disconnected"
         case .busy: "Another command is in progress"
+        case .recording: "Stop recording before changing the montage"
         }
     }
 }
@@ -248,9 +253,39 @@ final class ArgusRecorder {
             session.write(Argus.encodeCommand(cmd, payload: payload), to: ctrl)
         }
         guard response.status == Argus.Status.ok.rawValue else {
-            throw RecorderError.status(name, response.statusText)
+            var text = response.statusText
+            // A rejected SET_MONTAGE carries the reason as its one payload byte.
+            if cmd == .setMontage, let reason = response.payload.first {
+                text += " (" + (Argus.MontageError(rawValue: Int(reason))?.text ?? "reason \(reason)") + ")"
+            }
+            throw RecorderError.status(name, text)
         }
         return response
+    }
+
+    // MARK: - Montage configuration
+
+    /// Reads the montage in force on the device.
+    func readMontage() async throws -> Argus.Montage {
+        try await subscribeControl()
+        return try Argus.Montage.decode(try await send(.getMontage).payload)
+    }
+
+    /// Saves a montage on the device (kept in flash) and returns what the device then reports.
+    /// Refused while recording: the recorder decodes EEG with the montage read at start.
+    func writeMontage(_ montage: Argus.Montage) async throws -> Argus.Montage {
+        guard !isActive else { throw RecorderError.recording }
+        try await subscribeControl()
+        _ = try await send(.setMontage, payload: montage.encode(), timeout: .seconds(6))
+        return try Argus.Montage.decode(try await send(.getMontage).payload)
+    }
+
+    /// Control responses only arrive once Control is notifying.
+    private func subscribeControl() async throws {
+        guard let ctrl = session.characteristic(Argus.ctrlCBUUID) else {
+            throw RecorderError.missingCharacteristic("Control")
+        }
+        try await setNotify(true, for: ctrl)
     }
 
     private func finishCommand(_ result: Result<Argus.ControlResponse, Error>) {
@@ -286,6 +321,9 @@ final class ArgusRecorder {
 
     private func handleData(_ data: Data) {
         guard acceptingData else { return }
+        // Also roll epochs here: in the background the app only runs when BLE data
+        // wakes it, so the publish loop's timer can't be relied on.
+        rollEpochIfDue(now: .now)
         guard let packet = Argus.decodePacket(data), let kind = packet.kind else {
             malformedCount += 1
             return
@@ -408,7 +446,11 @@ final class ArgusRecorder {
         publishTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                publish()
+                // Building plot snapshots is wasted work nobody can see while
+                // backgrounded or locked; skip it to stay within background CPU limits.
+                if !Self.isInBackground {
+                    publish()
+                }
                 rollEpochIfDue(now: .now)
                 try? await Task.sleep(for: .milliseconds(100))
             }
@@ -455,6 +497,14 @@ final class ArgusRecorder {
                     latest: state.latest,
                     plot: samples)
             }
+    }
+
+    private static var isInBackground: Bool {
+        #if canImport(UIKit)
+        UIApplication.shared.applicationState == .background
+        #else
+        false
+        #endif
     }
 
     private static func hostMicros() -> UInt64 {

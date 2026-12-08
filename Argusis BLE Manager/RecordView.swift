@@ -198,6 +198,9 @@ private struct StreamCard: View {
                     .lineStyle(StrokeStyle(lineWidth: 1))
                 }
                 .chartYScale(domain: .automatic(includesZero: false))
+                // The default numeric scale includes zero, which stretches the axis back to
+                // the start of the recording; pin it to the window actually being plotted.
+                .chartXScale(domain: plotTimeRange)
                 .chartXAxis(.hidden)
                 .chartLegend(position: .bottom)
                 .frame(height: 120)
@@ -214,6 +217,19 @@ private struct StreamCard: View {
         let measured = String(format: "%.1f Hz", snapshot.measuredRateHz)
         guard let nominal = snapshot.nominalRateHz else { return measured }
         return measured + " / " + String(format: "%g Hz", nominal)
+    }
+
+    /// Time span covered by the plotted samples (at most the last 5 s).
+    private var plotTimeRange: ClosedRange<Double> {
+        var lower = Double.infinity
+        var upper = -Double.infinity
+        for sample in snapshot.plot {
+            lower = min(lower, sample.t)
+            upper = max(upper, sample.t)
+        }
+        guard lower.isFinite, upper.isFinite else { return 0...1 }
+        // A single point would give an empty range, which Charts can't scale to.
+        return lower...max(upper, lower + 0.001)
     }
 
     private var plotCaption: String? {

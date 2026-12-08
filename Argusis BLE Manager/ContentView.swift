@@ -5,8 +5,10 @@ import CoreBluetooth
 enum Route: Hashable {
     case patches
     case record
+    case configure
     case device(UUID)
     case epochs(UUID)
+    case montage(UUID)
 }
 
 /// Home page. Owns the single `BLEManager` so connections survive navigation.
@@ -27,6 +29,7 @@ struct ContentView: View {
                 VStack(spacing: 16) {
                     NavigationLink("Patches", value: Route.patches)
                     NavigationLink("Record", value: Route.record)
+                    NavigationLink("Configure Patch", value: Route.configure)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
@@ -39,6 +42,8 @@ struct ContentView: View {
                     PatchesView(ble: ble, path: $path)
                 case .record:
                     RecordView(ble: ble, recordings: recordings)
+                case .configure:
+                    ConfigurePatchView(ble: ble)
                 case .device(let id):
                     if let device = ble.devices[id] {
                         DeviceView(ble: ble, device: device)
@@ -50,6 +55,13 @@ struct ContentView: View {
                         EpochListView(recorder: recorder)
                     } else {
                         ContentUnavailableView("No Recording", systemImage: "waveform.slash")
+                    }
+                case .montage(let id):
+                    // The recorder owns the patch's Control channel, so montage commands go through it.
+                    if let session = ble.sessions[id], session.state == .connected {
+                        MontageEditorView(recorder: recordings.recorder(for: session))
+                    } else {
+                        ContentUnavailableView("Patch Not Connected", systemImage: "bandage")
                     }
                 }
             }
