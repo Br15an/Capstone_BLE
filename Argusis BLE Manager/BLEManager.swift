@@ -1,3 +1,4 @@
+import ArgusisCore
 import Foundation
 import CoreBluetooth
 import Observation
@@ -51,8 +52,8 @@ final class BLEManager: NSObject {
     private(set) var isPairing = false
     /// Result of a pairing that didn't find every patch; the UI shows an alert and clears it.
     var pairingMessage: String?
-    /// Called once per connection when a session's Argus Data and Control characteristics are found.
-    @ObservationIgnored var onArgusServiceReady: ((PeripheralSession) -> Void)?
+    /// Called once per connection when a session's Argusis Data and Control characteristics are found.
+    @ObservationIgnored var onArgusisServiceReady: ((PeripheralSession) -> Void)?
 
     /// UserDefaults key for the "Log received data" setting.
     static let logReceivedDataKey = "logReceivedData"
@@ -114,7 +115,7 @@ final class BLEManager: NSObject {
     func connect(_ device: DiscoveredDevice) {
         guard state(for: device.id) == .disconnected else { return }
         let session = PeripheralSession(peripheral: device.peripheral, name: device.name)
-        session.onArgusReady = { [weak self] in self?.onArgusServiceReady?($0) }
+        session.onArgusisReady = { [weak self] in self?.onArgusisServiceReady?($0) }
         session.logsReceivedData = logsReceivedData
         session.state = .connecting
         sessions[device.id] = session
@@ -282,7 +283,7 @@ extension BLEManager: CBCentralManagerDelegate {
 
 // MARK: - PeripheralSession
 
-/// Receives protocol-level events from a session (used by the Argus recorder).
+/// Receives protocol-level events from a session (used by the Argusis recorder).
 @MainActor
 protocol PeripheralSessionObserver: AnyObject {
     func session(_ session: PeripheralSession, didReceive data: Data, from characteristic: CBUUID)
@@ -301,9 +302,9 @@ final class PeripheralSession: NSObject {
     fileprivate(set) var state: ConnectionState = .disconnected
     /// Cancels a pending connection attempt that takes too long.
     @ObservationIgnored fileprivate var timeoutTask: Task<Void, Never>?
-    /// Called once, when both Argus Data and Control characteristics have been discovered.
-    @ObservationIgnored fileprivate var onArgusReady: ((PeripheralSession) -> Void)?
-    @ObservationIgnored private var reportedArgusReady = false
+    /// Called once, when both Argusis Data and Control characteristics have been discovered.
+    @ObservationIgnored fileprivate var onArgusisReady: ((PeripheralSession) -> Void)?
+    @ObservationIgnored private var reportedArgusisReady = false
     /// When false, notifications skip `latestValues` and `log`; explicit reads are still recorded.
     @ObservationIgnored var logsReceivedData = false
     private(set) var services: [CBService] = []
@@ -393,10 +394,10 @@ extension PeripheralSession: CBPeripheralDelegate {
         MainActor.assumeIsolated {
             if let message { lastError = message }
             characteristics[service.uuid] = service.characteristics ?? []
-            if !reportedArgusReady, characteristic(Argus.dataCBUUID) != nil,
-               characteristic(Argus.ctrlCBUUID) != nil {
-                reportedArgusReady = true
-                onArgusReady?(self)
+            if !reportedArgusisReady, characteristic(Argusis.dataCBUUID) != nil,
+               characteristic(Argusis.ctrlCBUUID) != nil {
+                reportedArgusisReady = true
+                onArgusisReady?(self)
             }
         }
     }

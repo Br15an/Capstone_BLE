@@ -1,3 +1,4 @@
+import ArgusisCore
 import SwiftUI
 import Charts
 import CoreBluetooth
@@ -37,7 +38,7 @@ struct RecordView: View {
 }
 
 private struct PatchRecordSection: View {
-    let recorder: ArgusRecorder
+    let recorder: ArgusisRecorder
     /// Details (montage, stream cards, charts) are collapsed by default.
     @State private var isExpanded = false
 
@@ -63,8 +64,31 @@ private struct PatchRecordSection: View {
                 StartedLine(startedAt: startedAt, isRunning: recorder.phase == .streaming)
             }
 
-            if !recorder.hasArgusService {
-                Text("Waiting for the Argus service… (is this an Argusis device?)")
+            if recorder.storesPlain {
+                Label("Test mode: recordings are stored unencrypted", systemImage: "lock.open")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            if recorder.savedSegments > 0 {
+                Text("Saved \(recorder.savedSegments) segment\(recorder.savedSegments == 1 ? "" : "s")")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            if recorder.isCheckingLoss {
+                Text("Checking saved data…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let report = recorder.lossReport {
+                LossReportLine(report: report)
+            }
+            if let storageError = recorder.storageError {
+                Text("Storage error: \(storageError)")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            if !recorder.hasArgusisService {
+                Text("Waiting for the Argusis service… (is this an Argusis device?)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -89,7 +113,7 @@ private struct PatchRecordSection: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Montage").font(.caption.bold())
                 Text(montage.describe()).font(.caption)
-                if let preset = Argus.presetMatching(montage) {
+                if let preset = Argusis.presetMatching(montage) {
                     Text("Preset: \(preset.name)").font(.caption2).foregroundStyle(.secondary)
                 }
             }
@@ -132,7 +156,7 @@ private struct PatchRecordSection: View {
 /// "Battery: 34% [bar]", or "Battery NA" when the level is unknown, followed by the
 /// charger state from the same BATTERY frame.
 private struct BatteryLine: View {
-    let reading: Argus.BatteryReading?
+    let reading: Argusis.BatteryReading?
 
     private var percent: Int? { reading?.knownPercent }
 
@@ -141,7 +165,7 @@ private struct BatteryLine: View {
             if let percent {
                 HStack(spacing: 6) {
                     Text("Battery: \(percent)%")
-                    Image(systemName: Argus.BatteryReading.symbolName(percent: percent))
+                    Image(systemName: Argusis.BatteryReading.symbolName(percent: percent))
                         .foregroundStyle(percent <= 20 ? .red : .green)
                 }
                 .font(.subheadline.monospacedDigit())
@@ -159,7 +183,7 @@ private struct BatteryLine: View {
 
     /// Charging state: BATTERY byte 0 (status) and byte 2 bit 0 (charger input present).
     @ViewBuilder
-    private func chargeLabel(_ reading: Argus.BatteryReading) -> some View {
+    private func chargeLabel(_ reading: Argusis.BatteryReading) -> some View {
         switch reading.status {
         case 1:
             Label("Charging", systemImage: "bolt.fill")
@@ -183,7 +207,7 @@ private struct BatteryLine: View {
     }
 }
 
-extension Argus.BatteryReading {
+extension Argusis.BatteryReading {
     /// Level known from this frame: nil when the patch reports it as unknown.
     var knownPercent: Int? { levelUnknown ? nil : percent }
 
@@ -200,7 +224,7 @@ extension Argus.BatteryReading {
 /// Live statistics, latest decoded values and (for EEG/PPG/IMU) a scrolling plot for one stream.
 private struct StreamCard: View {
     let snapshot: StreamSnapshot
-    let montage: Argus.Montage?
+    let montage: Argusis.Montage?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -215,6 +239,12 @@ private struct StreamCard: View {
             Text("\(snapshot.packets) packets · \(snapshot.frames) frames · \(snapshot.channels) ch")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+
+            if snapshot.reordered > 0 || snapshot.discarded > 0 {
+                Text("Reordered \(snapshot.reordered) · discarded \(snapshot.discarded) duplicate or late")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
 
             if snapshot.hasGaps {
                 Text("Gaps: \(snapshot.seqGaps) seq (\(snapshot.lostPackets) lost) · \(snapshot.droppedFlags) dropped · \(snapshot.timeGaps) time")
@@ -288,13 +318,13 @@ private struct StreamCard: View {
             let gains = montage?.gains() ?? [2]
             let labels = montage?.channelLabels() ?? []
             return row.enumerated().map { i, code in
-                let uv = Argus.eegCodeToUV(code, gain: Double(gains[min(i, gains.count - 1)]))
+                let uv = Argusis.eegCodeToUV(code, gain: Double(gains[min(i, gains.count - 1)]))
                 let label = i < labels.count ? labels[i] : "CH\(i + 1)"
                 return "\(label): \(String(format: "%.1f", uv)) µV (code \(code))"
             }
         case .ppg:
             return row.enumerated().map { i, code in
-                let label = i < Argus.ppgChannelLabels.count ? Argus.ppgChannelLabels[i] : "PPG \(i + 1)"
+                let label = i < Argusis.ppgChannelLabels.count ? Argusis.ppgChannelLabels[i] : "PPG \(i + 1)"
                 return "\(label): \(code)"
             }
         case .imu:
@@ -304,18 +334,18 @@ private struct StreamCard: View {
             }
             return lines
         case .temp:
-            return Argus.decodeTemps(row).enumerated().map { i, value in
-                let label = i < Argus.tempChannels.count ? Argus.tempChannels[i] : "Source \(i + 1)"
+            return Argusis.decodeTemps(row).enumerated().map { i, value in
+                let label = i < Argusis.tempChannels.count ? Argusis.tempChannels[i] : "Source \(i + 1)"
                 return "\(label): " + (value.map { String(format: "%.2f °C", $0) } ?? "unavailable")
             }
         case .battery:
-            guard let battery = try? Argus.decodeBattery(row) else { return [] }
+            guard let battery = try? Argusis.decodeBattery(row) else { return [] }
             return [
                 "Status: \(battery.statusDescription) · level: \(battery.percent.map { "\($0)%" } ?? "unknown")",
                 "Charger input: \(battery.chargerInput ? "yes" : "no") · \(battery.chgDtlsText)",
             ]
         case .spectral:
-            guard let reading = try? Argus.decodeSpectral(row) else { return [] }
+            guard let reading = try? Argusis.decodeSpectral(row) else { return [] }
             var flags = [String(format: "gain %gx", reading.gain)]
             if reading.ledOn { flags.append("LED on") }
             if reading.fast { flags.append("fast mode") }
@@ -329,6 +359,24 @@ private struct StreamCard: View {
             return ["Last sample: \(row[0])"]
         case .bioz:
             return ["I/Q: " + row.map(String.init).joined(separator: ", ")]
+        }
+    }
+}
+
+/// "Loss check: 0.0000% of 123,456 samples · passed" for the last recording (APP-3).
+struct LossReportLine: View {
+    let report: LossReport
+
+    var body: some View {
+        if let loss = report.lossPercent, let passed = report.passed {
+            Label("Loss check: \(String(format: "%.4f", loss))% of \(report.receivedSamples.formatted()) samples · \(passed ? "passed" : "failed")",
+                  systemImage: passed ? "checkmark.seal" : "xmark.seal")
+                .font(.caption)
+                .foregroundStyle(passed ? .green : .red)
+        } else {
+            Text("Loss check: no samples received")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 }

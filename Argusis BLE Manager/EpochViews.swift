@@ -18,7 +18,7 @@ struct StartedLine: View {
 
 /// The five most recent epochs, newest first, with a link to all of them.
 struct RecentEpochsSection: View {
-    let recorder: ArgusRecorder
+    let recorder: ArgusisRecorder
 
     var body: some View {
         Section {
@@ -81,7 +81,7 @@ struct StageBadge: View {
 
 /// Every epoch of the recording, with a per-stage summary and the features behind each stage.
 struct EpochListView: View {
-    let recorder: ArgusRecorder
+    let recorder: ArgusisRecorder
 
     var body: some View {
         List {

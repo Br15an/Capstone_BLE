@@ -10,7 +10,7 @@ Suggested features for the Argusis BLE app, most useful first. Finished items ar
 
 ## Device health and diagnostics
 
-These all decode from data the app already has in `ArgusProtocol.swift`.
+These all decode from data the app already has in `ArgusisProtocol.swift`.
 
 4. **Status screen** from `GET_STATUS`: which sensors work, the reset cause, the IMU chip, which temperature sources exist, and PMIC shutdown reasons.
 5. **Link screen** from `GET_LINK` and `GET_STATS`: signal strength, connection interval, MTU, PHY, lost packets and the last disconnect reason. This shows whether a drop was a supervision timeout (a radio problem).

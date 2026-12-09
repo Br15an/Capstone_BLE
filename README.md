@@ -2,6 +2,8 @@
 
 An iPhone prototype app for the Argusis V1 patch. It finds nearby Bluetooth devices, connects to patches, shows their data, records it (including with the phone locked) and edits the patch's electrode montage. Records are grouped into 30-second sleep epochs with a placeholder stage label.
 
+For how the app is built (its parts, data flow and files), see `ARCHITECTURE.md`.
+
 This is a test and prototype app. The sleep stages are a placeholder, not a validated method.
 
 ## Requirements
@@ -48,7 +50,7 @@ The **advanced flow** is below it:
 - A connection that doesn't succeed within 10 seconds is abandoned, and an alert reads "Unable to connect to [name]".
 - Several devices can be connected at once. Navigating between pages does not disconnect anything.
 
-**Battery monitoring.** When a patch's Argus service is found after connecting, the app subscribes to Control and Data, notes which streams the patch turns on by default, and stops all of them except BATTERY. The patch then sends only battery frames until a recording starts. Only battery frames are decoded outside a recording.
+**Battery monitoring.** When a patch's Argusis service is found after connecting, the app subscribes to Control and Data, notes which streams the patch turns on by default, and stops all of them except BATTERY. The patch then sends only battery frames until a recording starts. Only battery frames are decoded outside a recording.
 
 ### Advanced (device page)
 
@@ -78,7 +80,19 @@ The stream cards and charts update 4 times a second, and only while the Record s
 
 Recording continues with the app in the background or the phone locked (the `bluetooth-central` background mode).
 
-Recordings exist only while the app is running. Nothing is saved to disk.
+Samples are saved to segment files on the phone as the recording runs, and the segments are encrypted with a key kept in the Keychain (see **Local buffer** below). The sleep-stage results and epochs are not saved; they exist only while the app is running.
+
+### Local buffer
+
+Each recording writes a segment file every 256 packets, and the rest when it stops. The files are in the app's private Application Support folder, one folder per patch, with a `.sha256` checksum beside each segment.
+
+- **Encryption (default):** AES-256-GCM. The key is created on first use and kept in the Keychain, available after first unlock. Recording continues with the phone locked.
+- **Test mode** (Connect a Patch › Settings › Debugging): stores segments unencrypted, so they can be read without the key. It applies from the next Start, and the Record screen shows an orange label while it's on.
+- **Raw capture** (same Debugging section, off by default, applies from the next Start): keeps every notification exactly as received in `<session>-raw.bin` beside the segments, for comparison with the kit's decoder (`Tools/compare_capture.py`).
+- **Loss check (APP-3)** (same Debugging section, off by default, applies from the next Start): when a recording stops, the app reads its segments back and compares them with every valid packet that reached the receive handler. The Record screen shows the loss and whether it passed (below 0.1%), and a `<session>-loss.json` report is written beside the segments.
+- **Buffer screen** (same Debugging section): adds a Buffer link to the home page. It lists the loss reports and each segment with its patch, format, channels, packet count, and whether its checksum matches and it decodes. It isn't exported or viewable in Files.
+
+The app doesn't delete segments itself. Removing the app deletes them, and reinstalling makes encrypted segments unreadable because the key is removed too.
 
 ### Configure Patch
 
@@ -119,9 +133,15 @@ The thresholds are hand-picked. Expect many false "Awake" results on real data, 
 | `PatchesView.swift` | Scan results, Connect/Disconnect and Advanced buttons |
 | `PatchSettingsView.swift` | Patch-name storage (`PatchNames`), matching and the settings editor |
 | `DeviceView.swift` | The Advanced page |
-| `ArgusProtocol.swift` | Port of the protocol kit's `protocol.py`: packets, commands, status, link, charger, montage and presets |
-| `ArgusRecorder.swift` | Recording flow (Start/Stop), packet decoding, gap detection, plot data, montage read/write, per-device `RecordingManager` |
+| `ArgusisCore/` (local Swift package) | `ArgusisProtocol.swift`, the port of the protocol kit's `protocol.py` (packets, commands, status, link, charger, montage, presets), and its unit tests. No Bluetooth or UI, so the tests run on the Mac: `cd ArgusisCore && swift test` |
+| `Tools/make_reference_fixtures.py` | Builds the tests' known-answer packets and checks them against the kit's `protocol.py` |
+| `Tools/compare_capture.py` | Check 7: decodes a raw capture with the kit's `protocol.py` and compares it with the app's saved segments |
+| `ArgusisCore/` (simulator) | `SimulatedPatch.swift` streams known samples with injectable faults; `PacketEncoder.swift` builds packets; `RawCaptureFormat.swift` reads and writes raw captures |
+| `ArgusisRecorder.swift` | Recording flow (Start/Stop), packet decoding, gap detection, plot data, montage read/write, per-device `RecordingManager` |
 | `RecordView.swift` | The Record screen |
+| `BufferView.swift` | Debug Buffer screen, shown only when the Debugging › Buffer screen toggle is on |
+| `LocalStorage.swift` | Local Buffer storage: the Keychain key, segment files, and the test-mode setting (`StorageSettings`) |
+| `ArgusisCore/` (patch layer) | `PatchPipeline.swift` is the data path the recorder feeds: validate, count, reorder, seal. `LossLedger.swift` records what was received and checks saved data against it. `SegmentCodec.swift` writes and reads segment files (plain or AES-GCM). `PacketReorderer.swift` puts packets back in order |
 | `ConfigurePatchView.swift` | The Configure Patch list and the montage editor |
 | `EpochViews.swift` | Start-time line, Recent Epochs table and the View All page |
 | `SleepEpochs.swift` | 30-second epoch accumulator and the placeholder classifier |
@@ -141,12 +161,31 @@ The app follows the Argusis BLE protocol (firmware 1.0.0, protocol version 1). T
 ## Known limitations
 
 - Background recording survives locking the phone, but not the app being swiped away or iOS ending it for memory. Bluetooth state restoration is not implemented, so the app does not relaunch and reconnect.
-- Recordings are not saved, and the app has no export. Closing the app loses them.
+- Segments are not exported or uploaded yet, and sleep-stage results are not saved. If the app is closed mid-recording, samples not yet written to a segment (up to 255) are lost.
 - The sleep stages are a placeholder.
 - The montage cannot be changed while that patch is recording.
 - EEG and PPG charts remove the mean of a 5-second window. This is a rough baseline correction, not a proper filter.
 - The battery level only appears on patches that report it. The V1 hardware reports it as unknown, so most of the time the app shows "Battery NA". The charging indicator works regardless.
-- The app only uses the Argus Data and Control characteristics. Firmware update (SMP) is not implemented.
+- The app only uses the Argusis Data and Control characteristics. Firmware update (SMP) is not implemented.
+
+## Testing
+
+`TEST_REPORT.md` gives the status of each patch-layer test from the project blueprint, how to run the ones that are set up, and what the rest still need.
+
+### Running the package tests from the command line
+
+The protocol tests live in the `ArgusisCore` package and run on the Mac. They need no phone, simulator or Bluetooth. You need Xcode's command line tools installed.
+
+```
+cd ArgusisCore
+swift test
+```
+
+A passing run ends with `Test run with 11 tests in 3 suites passed`. To run one suite, filter by its type name: `swift test --filter ConversionTests` (also `SampleDecodingTests` or `PacketValidationTests`).
+
+To run them from Xcode instead, open `ArgusisCore/Package.swift` (**File › Open…**), choose the **ArgusisCore** scheme with **My Mac**, and press **⌘U**.
+
+To rebuild the test fixtures after a protocol change, see `TEST_REPORT.md`.
 
 ## Planned work
 

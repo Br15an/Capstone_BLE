@@ -52,6 +52,10 @@ struct PatchSettingsView: View {
     @AppStorage(PatchNames.storageKey) private var storage = PatchNames.defaultStorage
     @AppStorage(PatchNames.countKey) private var patchCount = PatchNames.defaultCount
     @AppStorage(BLEManager.logReceivedDataKey) private var logReceivedData = false
+    @AppStorage(StorageSettings.plainKey) private var plainTestStorage = false
+    @AppStorage(StorageSettings.lossCheckKey) private var lossCheck = false
+    @AppStorage(StorageSettings.rawCaptureKey) private var rawCapture = false
+    @AppStorage(BufferScreen.enabledKey) private var showBufferScreen = false
     @Environment(\.dismiss) private var dismiss
     @State private var names = PatchNames.defaultNames
 
@@ -66,7 +70,7 @@ struct PatchSettingsView: View {
                 } header: {
                     Text("Patch Device Names")
                 } footer: {
-                    Text("Pair connects one patch per name, strongest signal first. To connect several patches with the same name, enter it in each box. Names are matched ignoring case. Set the number of patches on the Connect a Patch screen.")
+                    Text("Pair connects one patch per name, strongest signal first. Set the number of patches on the Connect a Patch screen.")
                 }
 
                 Section {
@@ -77,10 +81,14 @@ struct PatchSettingsView: View {
 
                 Section {
                     Toggle("Log received data", isOn: $logReceivedData)
+                    Toggle("Store without encryption", isOn: $plainTestStorage)
+                    Toggle("Buffer screen", isOn: $showBufferScreen)
+                    Toggle("Loss check", isOn: $lossCheck)
+                    Toggle("Raw capture", isOn: $rawCapture)
                 } header: {
                     Text("Debugging")
                 } footer: {
-                    Text("Keeps every notification for the device's Advanced page. This costs processing while recording, so leave it off unless you're debugging.")
+                    Text("Log received data keeps every notification for the device's Advanced page. Test mode writes recordings unencrypted, so their files can be read directly. Buffer screen adds a Buffer link with verification. Loss check compares the saved data with what was received when a recording stops, and writes a report. Raw capture keeps every notification exactly as received, for comparison with the kit's decoder. Both apply from the next Start.")
                 }
             }
             .navigationTitle("Settings")

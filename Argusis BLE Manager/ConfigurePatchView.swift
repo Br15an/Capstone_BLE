@@ -1,3 +1,4 @@
+import ArgusisCore
 import SwiftUI
 import CoreBluetooth
 
@@ -38,16 +39,16 @@ struct ConfigurePatchView: View {
 /// Reads the patch's montage, edits it against the firmware's rules and saves it back.
 /// Mirrors the montage model in `pc_app/argus/protocol.py`.
 struct MontageEditorView: View {
-    let recorder: ArgusRecorder
+    let recorder: ArgusisRecorder
 
     /// What the device last reported; nil until the first read succeeds.
-    @State private var deviceMontage: Argus.Montage?
-    @State private var draft = Argus.Montage()
+    @State private var deviceMontage: Argusis.Montage?
+    @State private var draft = Argusis.Montage()
     @State private var isWorking = false
     @State private var errorMessage: String?
     @State private var savedMessage: String?
 
-    private var validation: Argus.MontageError { draft.validate() }
+    private var validation: Argusis.MontageError { draft.validate() }
     private var hasChanges: Bool { deviceMontage != nil && draft != deviceMontage }
 
     private var canApply: Bool {
@@ -72,7 +73,7 @@ struct MontageEditorView: View {
                         }
                     } else {
                         Button("Read Montage") { Task { await load() } }
-                            .disabled(!recorder.hasArgusService)
+                            .disabled(!recorder.hasArgusisService)
                     }
                 }
             } else {
@@ -83,7 +84,7 @@ struct MontageEditorView: View {
         .toolbar {
             ToolbarItem {
                 Button("Reload", systemImage: "arrow.clockwise") { Task { await load() } }
-                    .disabled(isWorking || !recorder.hasArgusService)
+                    .disabled(isWorking || !recorder.hasArgusisService)
             }
         }
         // Re-runs when battery-monitoring setup finishes, so a patch that just connected loads too.
@@ -99,14 +100,14 @@ struct MontageEditorView: View {
         Section {
             Picker("Preset", selection: presetSelection) {
                 Text("Custom").tag("")
-                ForEach(Argus.presets, id: \.key) { preset in
+                ForEach(Argusis.presets, id: \.key) { preset in
                     Text(preset.name).tag(preset.key)
                 }
             }
         } header: {
             Text("Electrode Scenario")
         } footer: {
-            if let preset = Argus.presetMatching(draft) {
+            if let preset = Argusis.presetMatching(draft) {
                 Text(preset.summary)
             } else {
                 Text("Presets set the electrode routing; gain, rate and PPG are kept.")
@@ -124,14 +125,14 @@ struct MontageEditorView: View {
         Section("Channel 1") {
             electrodePicker("+ electrode", selection: $draft.ch1Pos)
             electrodePicker("− electrode", selection: $draft.ch1Neg)
-            gainPicker(selection: $draft.ch1Gain, gains: Argus.ch1GainCodes.keys.sorted())
+            gainPicker(selection: $draft.ch1Gain, gains: Argusis.ch1GainCodes.keys.sorted())
         }
 
         if draft.channels == 2 {
             Section {
                 electrodePicker("+ electrode", selection: $draft.ch2Pos)
                 electrodePicker("− electrode", selection: $draft.ch2Neg)
-                gainPicker(selection: $draft.ch2Gain, gains: Argus.ch2GainCodes.keys.sorted())
+                gainPicker(selection: $draft.ch2Gain, gains: Argusis.ch2GainCodes.keys.sorted())
             } header: {
                 Text("Channel 2")
             } footer: {
@@ -141,12 +142,12 @@ struct MontageEditorView: View {
 
         Section {
             Picker("Bias", selection: $draft.bias) {
-                Text("Internal resistors").tag(Argus.biasInternal)
-                ForEach(Argus.electrodes, id: \.self) { el in
+                Text("Internal resistors").tag(Argusis.biasInternal)
+                ForEach(Argusis.electrodes, id: \.self) { el in
                     Text("RLD on E\(el)").tag(el)
                 }
             }
-            if draft.bias == Argus.biasInternal {
+            if draft.bias == Argusis.biasInternal {
                 resistorPicker("Bias resistor", selection: $draft.rbiasCode)
             }
         } header: {
@@ -157,7 +158,7 @@ struct MontageEditorView: View {
 
         Section {
             Picker("Sample rate", selection: $draft.rateHz) {
-                ForEach(Argus.supportedRates, id: \.self) { rate in
+                ForEach(Argusis.supportedRates, id: \.self) { rate in
                     Text("\(rate) Hz").tag(rate)
                 }
             }
@@ -179,7 +180,7 @@ struct MontageEditorView: View {
                         .foregroundStyle(item.role == "free" ? .secondary : .primary)
                 } label: {
                     Text("E\(item.electrode)")
-                    Text(Argus.electrodeConnectors[item.electrode] ?? "")
+                    Text(Argusis.electrodeConnectors[item.electrode] ?? "")
                 }
             }
         }
@@ -222,17 +223,17 @@ struct MontageEditorView: View {
     private var edaSection: some View {
         Section {
             Picker("EDA carrier", selection: $draft.eda) {
-                Text("Off").tag(Argus.edaOff)
-                Text("On CH1").tag(Argus.edaCH1)
-                if draft.channels == 2 || draft.eda == Argus.edaCH2 {
-                    Text("On CH2").tag(Argus.edaCH2)
+                Text("Off").tag(Argusis.edaOff)
+                Text("On CH1").tag(Argusis.edaCH1)
+                if draft.channels == 2 || draft.eda == Argusis.edaCH2 {
+                    Text("On CH2").tag(Argusis.edaCH2)
                 }
             }
-            if draft.eda != Argus.edaOff {
+            if draft.eda != Argusis.edaOff {
                 Picker("Carrier", selection: $draft.edaFreq) {
-                    ForEach(Argus.edaDividers.indices, id: \.self) { i in
-                        let hz = Double(draft.rateHz) / Double(Argus.edaDividers[i])
-                        Text("\(String(format: "%g", hz)) Hz (rate / \(Argus.edaDividers[i]))").tag(i)
+                    ForEach(Argusis.edaDividers.indices, id: \.self) { i in
+                        let hz = Double(draft.rateHz) / Double(Argusis.edaDividers[i])
+                        Text("\(String(format: "%g", hz)) Hz (rate / \(Argusis.edaDividers[i]))").tag(i)
                     }
                 }
                 resistorPicker("EDA bias resistor", selection: $draft.edaRbiasCode)
@@ -253,7 +254,7 @@ struct MontageEditorView: View {
 
     private func electrodePicker(_ title: String, selection: Binding<Int>) -> some View {
         Picker(title, selection: selection) {
-            ForEach(Argus.electrodes, id: \.self) { el in
+            ForEach(Argusis.electrodes, id: \.self) { el in
                 Text("E\(el)").tag(el)
             }
         }
@@ -269,8 +270,8 @@ struct MontageEditorView: View {
 
     private func resistorPicker(_ title: String, selection: Binding<Int>) -> some View {
         Picker(title, selection: selection) {
-            ForEach(Argus.rbiasMOhm.keys.sorted(), id: \.self) { code in
-                Text("\(String(format: "%g", Argus.rbiasMOhm[code] ?? 0)) MΩ").tag(code)
+            ForEach(Argusis.rbiasMOhm.keys.sorted(), id: \.self) { code in
+                Text("\(String(format: "%g", Argusis.rbiasMOhm[code] ?? 0)) MΩ").tag(code)
             }
         }
     }
@@ -279,9 +280,9 @@ struct MontageEditorView: View {
     /// the gain, rate and PPG settings already chosen.
     private var presetSelection: Binding<String> {
         Binding(
-            get: { Argus.presetMatching(draft)?.key ?? "" },
+            get: { Argusis.presetMatching(draft)?.key ?? "" },
             set: { key in
-                guard var montage = Argus.presets.first(where: { $0.key == key })?.montage else { return }
+                guard var montage = Argusis.presets.first(where: { $0.key == key })?.montage else { return }
                 montage.ch1Gain = draft.ch1Gain
                 montage.ch2Gain = draft.ch2Gain
                 montage.rateHz = draft.rateHz

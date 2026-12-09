@@ -1,3 +1,4 @@
+import ArgusisCore
 import SwiftUI
 import CoreBluetooth
 
@@ -9,6 +10,7 @@ enum Route: Hashable {
     case device(UUID)
     case epochs(UUID)
     case montage(UUID)
+    case buffer
 }
 
 /// Home page. Owns the single `BLEManager` so connections survive navigation.
@@ -19,6 +21,7 @@ struct ContentView: View {
     @AppStorage(PatchNames.storageKey) private var patchNamesStorage = PatchNames.defaultStorage
     @AppStorage(PatchNames.countKey) private var patchCount = PatchNames.defaultCount
     @AppStorage(BLEManager.logReceivedDataKey) private var logReceivedData = false
+    @AppStorage(BufferScreen.enabledKey) private var showBuffer = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -32,6 +35,9 @@ struct ContentView: View {
                     NavigationLink("Patches", value: Route.patches)
                     NavigationLink("Record", value: Route.record)
                     NavigationLink("Configure Patch", value: Route.configure)
+                    if showBuffer {
+                        NavigationLink("Buffer", value: Route.buffer)
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
@@ -46,6 +52,8 @@ struct ContentView: View {
                     RecordView(ble: ble, recordings: recordings)
                 case .configure:
                     ConfigurePatchView(ble: ble)
+                case .buffer:
+                    BufferView()
                 case .device(let id):
                     if let device = ble.devices[id] {
                         DeviceView(ble: ble, device: device)
@@ -81,8 +89,8 @@ struct ContentView: View {
             ble.logsReceivedData = enabled
         }
         .task {
-            // Every connected Argus patch reports its battery, recording or not.
-            ble.onArgusServiceReady = { [recordings] session in
+            // Every connected Argusis patch reports its battery, recording or not.
+            ble.onArgusisServiceReady = { [recordings] session in
                 recordings.recorder(for: session).startMonitoring()
             }
         }
@@ -121,7 +129,7 @@ struct ContentView: View {
     }
 
     /// Latest battery frame for this connection; a recorder from an earlier connection doesn't count.
-    private func battery(for session: PeripheralSession) -> Argus.BatteryReading? {
+    private func battery(for session: PeripheralSession) -> Argusis.BatteryReading? {
         guard let recorder = recordings.existingRecorder(for: session.peripheral.identifier),
               recorder.session === session else { return nil }
         return recorder.latestBattery
@@ -131,13 +139,13 @@ struct ContentView: View {
 /// Battery level and a small charging bolt from a patch's latest BATTERY frame.
 /// Shows nothing until a frame arrives, or when it has neither a known level nor charging.
 private struct HomeBatteryBadge: View {
-    let reading: Argus.BatteryReading?
+    let reading: Argusis.BatteryReading?
 
     var body: some View {
         if let reading, reading.knownPercent != nil || reading.isCharging {
             HStack(spacing: 2) {
                 if let percent = reading.knownPercent {
-                    Image(systemName: Argus.BatteryReading.symbolName(percent: percent))
+                    Image(systemName: Argusis.BatteryReading.symbolName(percent: percent))
                         .foregroundStyle(percent <= 20 ? .red : .green)
                     Text("\(percent)%")
                         .monospacedDigit()

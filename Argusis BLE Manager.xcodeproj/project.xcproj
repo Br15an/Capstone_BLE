@@ -10,6 +10,12 @@
       "Base",
     ],
   },
+  "packages": [
+    {
+      "kind": "local",
+      "path": "ArgusisCore",
+    },
+  ],
   "files": [
     {
       "kind": "folder",
@@ -30,6 +36,7 @@
       "name": "Products",
       "children": [
         { "path": "<PRODUCTS>/Argusis BLE Manager.app", "id": "000000000000000000000120", "type": "wrapper.application", "index": false },
+        { "path": "<PRODUCTS>/Argusis BLE ManagerTests.xctest", "id": "854E7EBF30C8D6B800D4DC29", "type": "wrapper.cfbundle", "index": false },
       ],
     },
   ],
@@ -44,11 +51,18 @@
         "frameworks",
         "resources",
       ],
+      "package-product-members": [
+        {
+          "product-name": "ArgusisCore",
+          "build-phase": { "build-phase": "frameworks" },
+        },
+      ],
       "build-settings": {
         "CODE_SIGN_STYLE": "Automatic",
         "CURRENT_PROJECT_VERSION": "1",
         "DEVELOPMENT_TEAM": "6WBQ46L538",
         "ENABLE_APP_SANDBOX": "YES",
+        "ENABLE_DEBUG_DYLIB": "YES",
         "ENABLE_PREVIEWS": "YES",
         "ENABLE_USER_SELECTED_FILES": "readonly",
         "GENERATE_INFOPLIST_FILE": "YES",
@@ -80,6 +94,39 @@
         "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY": "YES",
         "SWIFT_VERSION": "5.0",
         "TARGETED_DEVICE_FAMILY": "1,2,7",
+      },
+    }, {
+      "name": "Argusis BLE ManagerTests",
+      "id": "854E7EBE30C8D6B800D4DC29",
+      "product": "Products/Argusis BLE ManagerTests.xctest",
+      "product-type": "bundle.unit-test",
+      "test-host-target": "Argusis BLE Manager",
+      "dependencies": [
+        "Argusis BLE Manager",
+      ],
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+        "resources",
+      ],
+      "build-settings": {
+        "BUNDLE_LOADER": "$(TEST_HOST)",
+        "CODE_SIGN_STYLE": "Automatic",
+        "CURRENT_PROJECT_VERSION": "1",
+        "DEVELOPMENT_TEAM": "6WBQ46L538",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "MARKETING_VERSION": "1.0",
+        "PRODUCT_BUNDLE_IDENTIFIER": "Capstone.Argusis-BLE-ManagerTests",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SDKROOT": "iphoneos",
+        "STRING_CATALOG_GENERATE_SYMBOLS": "NO",
+        "SWIFT_APPROACHABLE_CONCURRENCY": "YES",
+        "SWIFT_EMIT_LOC_STRINGS": "NO",
+        "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY": "YES",
+        "SWIFT_VERSION": "5.0",
+        "TARGETED_DEVICE_FAMILY": "1,2",
+        "TEST_HOST": "$(BUILT_PRODUCTS_DIR)/Argusis BLE Manager.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Argusis BLE Manager",
+        "VALIDATE_PRODUCT[config=Release]": "YES",
       },
     },
   ],
@@ -154,5 +201,5 @@
     "XROS_DEPLOYMENT_TARGET": "27.2",
   },
   "last-upgrade": "27.0",
-  "last-swift-update": "27.0",
+  "last-swift-update": "27.2",
 }
